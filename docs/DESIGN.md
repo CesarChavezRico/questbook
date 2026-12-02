@@ -786,3 +786,11 @@ green by itself there.
   carried on. Not verified in the client: that the tab containers answer through `C_Container` while the bank is open, and
   the event names. Not fixed here: the state is one table per account, so another character's login still carries Thara's
   bank and recipes along (seen 2026-11-25; no ticket yet).
+- **v0.45.0, sync: every chapter of the guide in one command (4BI-42).** Cesar, 2026-12-02: getting the guide's steps
+  through the game was convoluted, because the export covered only the chapter he stood in. `/qb sync guide all` goes
+  through every guide RestedXP holds (`RXP.guides`), has RestedXP open each with its own `FetchGuide` (what its "load all
+  guides" option does), takes the steps as this character would see them (`ProcessGuideTable`, without making the guide
+  current) and stores the chapter; two guides per tick so the game does not freeze. Nothing is decrypted by QuestBook.
+  Element fields planning does not use (world coordinates, pin and arrow settings, duplicates) are no longer stored, which
+  makes a chapter about a third of its size. `/qb sync guide clear` removes the export from the settings file once it has
+  been sent. Not verified in the client: that those two RestedXP calls work from outside, the time it takes, the file size.

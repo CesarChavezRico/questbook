@@ -97,5 +97,43 @@ QuestBookState = nil; __fire("PLAYER_LOGOUT")
 assert(gold() == 777 and #QuestBookState.bags == 2, "at a real logout the game is not read again: the whole snapshot is written")
 slash("sync now"); __take(); assert(gold() == 777 and #QuestBookState.bags == 2, "a hollow read on request keeps the last whole state too")
 C_Container, UnitXPMax = realC, realMax
+-- v0.45.0: every chapter. Stand-in for RestedXP's store of guides: one already open, one it has to open, one it cannot
+-- open, one internal. ProcessGuideTable gives the steps as the character sees them.
+QuestBookGuide = nil
+local fetched, processed = 0, 0
+RXP.guides = {
+  ["G||10-12 Elwynn"] = { group = "G", name = "10-12 Elwynn", version = 3, steps = { { elements = { { text = "raw step", tag = "accept", questId = 1, wx = 5, wpHash = 9, x = 40.5, textReplaced = { "a" } } } } } },
+  ["G||12-14 Westfall"] = { group = "G", name = "12-14 Westfall", version = 4, key = "k2" },
+  ["G||broken"] = { group = "G", name = "broken", key = "k3" },
+  ["G||internal"] = { group = "G", name = "internal", internal = true },
+}
+RXP.FetchGuide = function(self, guide)
+  assert(self == RXP, "called as a method"); fetched = fetched + 1
+  if guide.name == "broken" then return nil end
+  guide.steps = { { elements = { { text = "one" } } }, { elements = { { text = "two" } } } }
+  return guide
+end
+RXP.ProcessGuideTable = function(guide)
+  processed = processed + 1
+  local copy = { group = guide.group, name = guide.name, version = guide.version, steps = {} }
+  for i, st in ipairs(guide.steps) do copy.steps[i] = { index = i, elements = st.elements } end
+  return copy
+end
+slash("sync guide all"); local started = table.concat(__take(), "\n")
+for _ = 1, 6 do __runTimers() end
+local finished = started .. "\n" .. table.concat(__take(), "\n")
+assert(finished:find("opening and writing all 4 guides", 1, true), "says it started: " .. finished)
+assert(finished:find("all chapters: 2 written (3 steps), 1 could not be opened, 1 skipped", 1, true), "says what happened: " .. finished)
+assert(fetched == 2 and processed == 2, "only a guide that is not open yet is opened; each open one is processed")
+local c1, c2 = QuestBookGuide.chapters["G / 10-12 Elwynn"], QuestBookGuide.chapters["G / 12-14 Westfall"]
+assert(c1 and c1.count == 1 and c1.how == "all" and c1.steps[1].index == 1 and c2 and c2.count == 2 and c2.version == "4:?", "both chapters stored, as processed")
+local el = c1.steps[1].elements[1]
+assert(el.text == "raw step" and el.questId == 1 and el.x == 40.5 and el.wx == nil and el.wpHash == nil and el.textReplaced == nil, "what planning uses is kept, the bulky rest is left out")
+assert(QuestBookGuide.chapters["G / broken"] == nil and QuestBookGuide.chapters["G / internal"] == nil, "nothing stored for a guide that did not open or is internal")
+RXP.ProcessGuideTable = function() error("boom") end
+QuestBookGuide = nil; slash("sync guide all"); for _ = 1, 6 do __runTimers() end; __take()
+assert(QuestBookGuide.chapters["G / 12-14 Westfall"].how == "all-raw", "processing failed: the guide as opened is stored, and marked so")
+slash("sync guide clear"); assert(said("2 exported chapter%(s%) removed") and QuestBookGuide == nil, "clear")
+RXP.guides = nil; slash("sync guide all"); assert(said("RestedXP Guides is not loaded"), "no store of guides")
 slash("sync zzz"); assert(said("/qb sync || now"), "usage")
 print("sync: ok")
