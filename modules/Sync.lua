@@ -51,11 +51,19 @@ end
 
 -- Every plain value (text, number, yes/no) of a RestedXP table, and one level of small lists of plain values (a step's
 -- coordinates, a list of quest ids). Functions, frames and back-references (element.step) are left out.
+-- Fields of a guide element that planning does not use (world coordinates, pin and arrow settings, the text before its
+-- colour codes were applied, duplicates of other fields). Left out since the all-chapters export (v0.45.0): with them a
+-- chapter is about three times as large, and the whole guide would be well over ten megabytes in the settings file.
+local SKIP = { wx = true, wy = true, wpHash = true, instance = true, fixedMapID = true, textReplaced = true, dynamicText = true,
+  flags = true, radius = true, hidePin = true, arrow = true, icon = true, unitlist = true, tooltipText = true, label = true,
+  map = true, timerText = true }
+
 local function Scalars(t)
   local out, n = {}, 0
   for k, v in pairs(t) do
     if n >= FIELDS_MAX then break end
     local tk, tv = type(k), type(v)
+    if SKIP[k] then tk = nil end
     if tk == "string" or tk == "number" then
       if tv == "string" then out[k] = Plain(v); n = n + 1
       elseif tv == "number" or tv == "boolean" then out[k] = v; n = n + 1
@@ -103,20 +111,19 @@ local function CurrentGuide()
 end
 
 -- Write the loaded chapter into QuestBookGuide. Returns the key and the number of steps, or nil and why.
-function mod:ExportGuide()
-  local guide = CurrentGuide()
-  if not guide then return nil, "no guide is loaded in RestedXP" end
+-- One guide (as RestedXP holds it, with steps) copied into QuestBookGuide. Returns the key and the number of steps.
+local function StoreChapter(guide, how)
   local steps = {}
   for i, step in ipairs(guide.steps) do
     if type(step) == "table" then
-      local s = Scalars(step)
-      s.elements = {}
+      local st = Scalars(step)
+      st.elements = {}
       if type(step.elements) == "table" then
         for _, e in ipairs(step.elements) do
-          if type(e) == "table" then s.elements[#s.elements + 1] = Scalars(e) end
+          if type(e) == "table" then st.elements[#st.elements + 1] = Scalars(e) end
         end
       end
-      steps[i] = s
+      steps[i] = st
     else
       steps[i] = {}
     end
@@ -126,9 +133,76 @@ function mod:ExportGuide()
   if type(store.chapters) ~= "table" then store.chapters = {} end
   local key = GuideKey(guide)
   local head = Scalars(guide)
-  store.chapters[key] = { key = key, guide = head, steps = steps, count = #steps, version = Version(guide), imported = Imported(), at = Call("time") }
+  store.chapters[key] = { key = key, guide = head, steps = steps, count = #steps, version = Version(guide), imported = Imported(), at = Call("time"), how = how }
   store.v = VERSION
   return key, #steps
+end
+
+-- Write the loaded chapter into QuestBookGuide. Returns the key and the number of steps, or nil and why.
+function mod:ExportGuide()
+  local guide = CurrentGuide()
+  if not guide then return nil, "no guide is loaded in RestedXP" end
+  return StoreChapter(guide, "current")
+end
+
+-- EVERY chapter (v0.45.0). Cesar, 2026-12-02: "now we are using the game to get the guide steps, it's convoluted": the
+-- export covered only the chapter he stood in, one per visit. RestedXP keeps every imported guide in `RXP.guides` and
+-- opens one with its own FetchGuide (the same call its "load all guides" option makes for each); ProcessGuideTable then
+-- gives the steps as this character would see them, without making the guide the current one. Nothing is decrypted here:
+-- RestedXP opens its guides, and what it then holds in memory is copied. A few guides per tick, because opening over a
+-- hundred at once would freeze the game for seconds.
+-- UNVERIFIED (client only): that FetchGuide and ProcessGuideTable can be called this way from outside, and how long it takes.
+local ALL_PER_TICK = 2
+local all                        -- the run in progress: { keys, i, done, steps, failed, skipped }
+
+local function AllStep()
+  local rxp = _G.RXP
+  if not all or type(rxp) ~= "table" or type(rxp.guides) ~= "table" then all = nil; return end
+  for _ = 1, ALL_PER_TICK do
+    all.i = all.i + 1
+    local index = all.keys[all.i]
+    if index == nil then
+      QB:Say(string.format("sync: all chapters: %d written (%d steps), %d could not be opened, %d skipped. /reload or log out, then send QuestBook.lua; /qb sync guide clear afterwards keeps the settings file small",
+        all.done, all.steps, all.failed, all.skipped))
+      all = nil
+      return
+    end
+    local guide = rxp.guides[index]
+    local ok, opened = false, nil
+    if type(guide) == "table" and not guide.internal and not guide.empty then
+      if type(guide.steps) == "table" then ok, opened = true, guide
+      elseif type(rxp.FetchGuide) == "function" then ok, opened = pcall(rxp.FetchGuide, rxp, guide) end
+      if ok and type(opened) == "table" and type(opened.steps) == "table" then
+        local shown = opened
+        if type(rxp.ProcessGuideTable) == "function" then
+          local okP, processed = pcall(rxp.ProcessGuideTable, opened)
+          if okP and type(processed) == "table" and type(processed.steps) == "table" and #processed.steps > 0 then shown = processed end
+        end
+        local okS, _, n = pcall(StoreChapter, shown, shown == opened and "all-raw" or "all")
+        if okS then all.done = all.done + 1; all.steps = all.steps + (tonumber(n) or 0) else all.failed = all.failed + 1 end
+      else
+        all.failed = all.failed + 1
+      end
+    else
+      all.skipped = all.skipped + 1
+    end
+    if all.i % 20 == 0 then QB:Say(string.format("sync: all chapters: %d of %d ...", all.i, #all.keys)) end
+  end
+  if C_Timer and C_Timer.After then C_Timer.After(0.05, function() QB:Safe(mod, AllStep) end) else AllStep() end
+end
+
+-- Start the run. Returns the number of guides it will go through, or nil and why.
+function mod:ExportAll()
+  if all then return nil, "an export of all chapters is already running" end
+  local rxp = _G.RXP
+  if type(rxp) ~= "table" or type(rxp.guides) ~= "table" then return nil, "RestedXP Guides is not loaded" end
+  local keys = {}
+  for index in pairs(rxp.guides) do keys[#keys + 1] = index end
+  if #keys == 0 then return nil, "RestedXP has no guides" end
+  table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+  all = { keys = keys, i = 0, done = 0, steps = 0, failed = 0, skipped = 0 }
+  AllStep()
+  return #keys
 end
 
 -- ---------------------------------------------------------------- the character
@@ -831,6 +905,15 @@ QB:RegisterSlash(mod, "sync", function(rest)
     for _, b in ipairs(s.bags or {}) do items = items + #b.items; free = free + b.free end
     QB:Say(string.format("sync: state written: level %s, %d quests, %d bag items (%d slots free)%s. It reaches the file at /reload or logout",
       tostring(s.level or "?"), #(s.quests or {}), items, free, s.guide and (", guide step " .. tostring(s.guide.step or "?")) or ", no guide loaded"))
+  elseif sub == "guide" and (rest or ""):lower():find("^%s*guide%s+all") then
+    local n, why = mod:ExportAll()
+    if n then QB:Say(string.format("sync: opening and writing all %d guides RestedXP holds; this takes a little while, and says when it is done", n))
+    else QB:Say("sync: " .. tostring(why)) end
+  elseif sub == "guide" and (rest or ""):lower():find("^%s*guide%s+clear") then
+    local n = 0
+    if type(_G.QuestBookGuide) == "table" and type(_G.QuestBookGuide.chapters) == "table" then for _ in pairs(_G.QuestBookGuide.chapters) do n = n + 1 end end
+    _G.QuestBookGuide = nil
+    QB:Say(string.format("sync: %d exported chapter(s) removed from the settings file (at the next /reload or logout); the chapter you are in is written again by itself", n))
   elseif sub == "guide" then
     local key, n = mod:ExportGuide()
     if key then QB:Say(string.format("sync: guide chapter \"%s\" written, %d steps. It reaches the file at /reload or logout", key, n))
@@ -840,7 +923,7 @@ QB:RegisterSlash(mod, "sync", function(rest)
     if arg == "on" or arg == "off" then mod.db.auto = arg == "on" elseif arg then QB:Usage("/qb sync auto on | off") end
     QB:Say("sync: the state is " .. (mod.db.auto and "written by itself when the UI unloads" or "written only by /qb sync now"))
   else
-    if sub ~= "" and sub ~= "status" then QB:Usage("/qb sync | now | guide | auto on|off") end
+    if sub ~= "" and sub ~= "status" then QB:Usage("/qb sync | now | guide | guide all | guide clear | auto on|off") end
     local chapters = 0
     local store = _G.QuestBookGuide
     if type(store) == "table" and type(store.chapters) == "table" then for _ in pairs(store.chapters) do chapters = chapters + 1 end end
@@ -851,4 +934,4 @@ QB:RegisterSlash(mod, "sync", function(rest)
       guide and string.format("\"%s\", version %s", GuideKey(guide), tostring(guide.version or "?")) or "none loaded",
       imp and imp.id and string.format("; imported file: %s guides, id %s", tostring(imp.guides or "?"), tostring(imp.id)) or ""))
   end
-end, "sync: the character (QuestBookState) and the guide (QuestBookGuide) written to the settings file for planning away from the game: now | guide | auto on|off")
+end, "sync: the character (QuestBookState) and the guide (QuestBookGuide) written to the settings file for planning away from the game: now | guide (this chapter) | guide all (every chapter) | guide clear | auto on|off")
